@@ -1,0 +1,8 @@
+spring.config.import: optional:file:.env.prod[.properties]
+springdoc:
+  api-docs.enabled: false
+  swagger-ui.enabled: false
+management:
+  otlp.metrics.export:
+    enabled: true
+    url: ${OTLP_URL:http://localhost:4318}/v1/metrics

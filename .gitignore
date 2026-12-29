@@ -1,0 +1,14 @@
+logs/
+target/
+.idea/
+*.iml
+.classpath
+.project
+.settings/
+.vscode/
+*.class
+*.log
+.env
+*.jar
+*.war
+.DS_Store

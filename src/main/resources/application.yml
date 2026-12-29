@@ -1,0 +1,38 @@
+spring:
+  application.name: sitarabeads
+  profiles.default: uat
+  datasource:
+    url: jdbc:postgresql://${DB_HOST}:${DB_PORT:5432}/${DB_NAME}
+    username: ${DB_USER}
+    password: ${DB_PASSWORD}
+  jpa:
+    open-in-view: false
+    hibernate.ddl-auto: validate
+  data.redis:
+    host: ${REDIS_HOST:localhost}
+    port: ${REDIS_PORT:6379}
+    password: ${REDIS_PASSWORD:}
+  cache:
+    type: redis
+    redis.time-to-live: 60s
+  docker.compose.enabled: ${DOCKER_COMPOSE_ENABLED:false}
+app:
+  upload-dir: ${UPLOAD_DIR:uploads}
+  import:
+    threads: ${IMPORT_THREADS:4}
+    batch-size: ${IMPORT_BATCH_SIZE:500}
+  jwt:
+    secret: ${JWT_SECRET}
+    access-ttl: ${JWT_ACCESS_TTL:15m}
+    refresh-ttl: ${JWT_REFRESH_TTL:7d}
+  bulk-import:
+    storage-dir: ${BULK_IMPORT_DIR:./data/bulk-import}
+    batch-size: ${BULK_IMPORT_BATCH_SIZE:500}
+  worker-threads: ${BULK_IMPORT_THREADS:4}
+  admin:
+    email: ${ADMIN_EMAIL:}
+    password: ${ADMIN_PASSWORD:}
+  public-api-url: ${PUBLIC_API_URL:https://api.github.com/zen}
+management:
+  endpoints.web.exposure.include: health,info,metrics
+  otlp.metrics.export.enabled: false
