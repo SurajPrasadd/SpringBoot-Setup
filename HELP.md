@@ -249,6 +249,8 @@ echo "ACCESS=$ACCESS"
 # Me
 curl -s -X GET "$BASE/api/v1/auth/me" -H "Authorization: Bearer $ACCESS"
 
+http://localhost:8080/public/results/<random-id>.csv
+
 # Refresh (Basic client)
 curl -s -X POST "$BASE/api/v1/auth/refresh" \
   -u "mobile-app:change-me-refresh-secret" \

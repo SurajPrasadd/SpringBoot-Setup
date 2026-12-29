@@ -49,7 +49,10 @@ public class BasicAuthClientFilter extends OncePerRequestFilter {
             String header = request.getHeader(HttpHeaders.AUTHORIZATION);
             if (header != null && header.regionMatches(true, 0, "Basic ", 0, 6)) {
                 try {
-                    authenticateBasic(header.substring(6).trim(), request.getRequestURI());
+                    // Path without the context path, so patterns like /api/v1/** still match
+                    String path = request.getRequestURI()
+                            .substring(request.getContextPath().length());
+                    authenticateBasic(header.substring(6).trim(), path);
                 } catch (Exception ex) {
                     // Leave context empty; security rules will reject if auth is required
                     logger.debug("Basic client auth failed: " + ex.getMessage());
@@ -60,8 +63,9 @@ public class BasicAuthClientFilter extends OncePerRequestFilter {
         filterChain.doFilter(request, response);
     }
 
-    private void authenticateBasic(String base64Credentials, String requestUri) {
-        String decoded = new String(Base64.getDecoder().decode(base64Credentials), StandardCharsets.UTF_8);
+    private void authenticateBasic(String base64Credentials, String requestPath) {
+        String decoded = new String(
+                Base64.getDecoder().decode(base64Credentials), StandardCharsets.UTF_8);
         int colon = decoded.indexOf(':');
         if (colon < 1) {
             return;
@@ -70,26 +74,13 @@ public class BasicAuthClientFilter extends OncePerRequestFilter {
         String rawSecret = decoded.substring(colon + 1);
 
         List<BasicAuthClient> clients = clientRepository.findByClientId(clientId);
-        if (clients.isEmpty()) {
-            return;
-        }
 
-        // Secret is the same for all rows of this client; verify once against first matching hash
-        BasicAuthClient secretRow = clients.stream()
-                .filter(c -> passwordEncoder.matches(rawSecret, c.getClientSecret()))
-                .findFirst()
-                .orElse(null);
-        if (secretRow == null) {
-            return;
-        }
-
-        // Path must match at least one pattern for this client
-        boolean pathAllowed = clients.stream()
-                .filter(c -> passwordEncoder.matches(rawSecret, c.getClientSecret()))
-                .map(BasicAuthClient::getPattern)
-                .anyMatch(pattern -> pattern != null && pathMatcher.match(pattern, requestUri));
-
-        if (!pathAllowed) {
+        // Check the cheap path pattern first, then the slow password hash
+        boolean allowed = clients.stream()
+                .filter(c -> c.getPattern() != null
+                        && pathMatcher.match(c.getPattern(), requestPath))
+                .anyMatch(c -> passwordEncoder.matches(rawSecret, c.getClientSecret()));
+        if (!allowed) {
             return;
         }
 

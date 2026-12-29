@@ -9,29 +9,32 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.csv.CSVFormat;
 import org.apache.commons.csv.CSVPrinter;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.scheduling.annotation.Async;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.support.TransactionTemplate;
 
-import java.io.BufferedWriter;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.util.*;
 import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 /**
- * Async worker: streams the uploaded file, processes rows in parallel batches,
- * writes a pass/fail result CSV, and updates job counters.
+ * One thread reads the file and writes to the DB. The pool only hashes passwords.
  */
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class BulkImportProcessor {
+
+    /** Roles a CSV is allowed to assign. */
+    private static final Set<String> IMPORTABLE_ROLES = Set.of("USER");
 
     private final BulkImportJobRepository jobRepository;
     private final UserRepository userRepository;
@@ -40,232 +43,234 @@ public class BulkImportProcessor {
     private final BulkFileParser fileParser;
     private final TransactionTemplate transactionTemplate;
 
-    @Value("${app.bulk-import.batch-size:500}")
+    @Value("${app.bulk-import.batch-size:1000}")
     private int batchSize;
 
-    @Value("${app.bulk-import.worker-threads:4}")
+    /** 0 means one hashing thread per CPU core. */
+    @Value("${app.bulk-import.worker-threads:0}")
     private int workerThreads;
+
+    @Value("${app.bulk-import.public-dir:./data/public-results}")
+    private String publicDir;
+
+    private static final class Counts {
+        long total, success, failed;
+    }
+
+    private record Pending(ImportRow row, String email, Set<Role> roles) {}
+
+    private record Hashed(Pending pending, String hash) {}
 
     @Async("bulkImportExecutor")
     public void processAsync(UUID jobId) {
-        log.info("Bulk import worker started for job {}", jobId);
-        BulkImportJob job = null;
-        // Retry a few times in case of rare replication/visibility lag
-        for (int i = 0; i < 10; i++) {
-            job = jobRepository.findById(jobId).orElse(null);
-            if (job != null) {
-                break;
-            }
-            try {
-                Thread.sleep(200);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return;
-            }
-        }
+        // Called after commit, so the row is already visible: no sleep or retry.
+        BulkImportJob job = jobRepository.findById(jobId).orElse(null);
         if (job == null) {
-            log.error("Bulk import job not found after retries: {}", jobId);
+            log.error("Bulk import job not found: {}", jobId);
             return;
         }
-
         job.setStatus(BulkImportStatus.PROCESSING);
         job.setStartedAt(Instant.now());
-        jobRepository.save(job);
-        log.info("Bulk import job {} status=PROCESSING file={}", jobId, job.getOriginalFilename());
+        job = jobRepository.save(job);
 
         Path source = Path.of(job.getStoragePath());
-        Path result = Path.of(job.getStoragePath() + ".result.csv");
+        // Random name, so the link cannot be guessed from the job id
+        Path result = Path.of(publicDir).toAbsolutePath().normalize()
+                .resolve(UUID.randomUUID() + ".csv");
+        Counts counts = new Counts();
+        ExecutorService pool = Executors.newFixedThreadPool(workerThreads > 0
+                ? workerThreads
+                : Runtime.getRuntime().availableProcessors());
+        String error = null;
 
-        AtomicLong total = new AtomicLong();
-        AtomicLong success = new AtomicLong();
-        AtomicLong failed = new AtomicLong();
+        try {
+            Files.createDirectories(result.getParent());
+        } catch (IOException e) {
+            log.error("Cannot create result folder", e);
+        }
 
-        ExecutorService pool = Executors.newFixedThreadPool(Math.max(2, workerThreads));
-        try (BufferedWriter writer = Files.newBufferedWriter(result, StandardCharsets.UTF_8);
-             CSVPrinter printer = new CSVPrinter(writer, CSVFormat.DEFAULT.builder()
-                     .setHeader("row", "name", "email", "status", "message")
-                     .build())) {
+        try (CSVPrinter printer = new CSVPrinter(
+                Files.newBufferedWriter(result, StandardCharsets.UTF_8),
+                CSVFormat.DEFAULT.builder()
+                        .setHeader("row", "name", "email", "status", "message")
+                        .build())) {
 
+            Map<String, Role> roles = loadRoles();
+            Set<String> seenEmails = new HashSet<>(); // duplicates inside the file
             List<ImportRow> batch = new ArrayList<>(batchSize);
-            Object writeLock = new Object();
 
             fileParser.parse(source, job.getOriginalFilename(), row -> {
                 batch.add(row);
                 if (batch.size() >= batchSize) {
-                    flushBatch(new ArrayList<>(batch), pool, printer, writeLock, success, failed, total, jobId);
+                    processBatch(batch, roles, seenEmails, pool, printer, counts, jobId);
                     batch.clear();
                 }
             });
             if (!batch.isEmpty()) {
-                flushBatch(new ArrayList<>(batch), pool, printer, writeLock, success, failed, total, jobId);
+                processBatch(batch, roles, seenEmails, pool, printer, counts, jobId);
             }
-
-            // Wait for remaining tasks
-            pool.shutdown();
-            if (!pool.awaitTermination(2, TimeUnit.HOURS)) {
-                pool.shutdownNow();
-            }
-
-            job = jobRepository.findById(jobId).orElse(job);
-            job.setTotalRows(total.get());
-            job.setProcessedRows(total.get());
-            job.setSuccessRows(success.get());
-            job.setFailedRows(failed.get());
-            job.setResultPath(result.toAbsolutePath().toString());
-            job.setStatus(BulkImportStatus.COMPLETED);
-            job.setCompletedAt(Instant.now());
-            jobRepository.save(job);
-            log.info("Bulk import {} completed: total={} success={} failed={}",
-                    jobId, total.get(), success.get(), failed.get());
-
         } catch (Exception e) {
             log.error("Bulk import {} failed", jobId, e);
+            error = String.valueOf(e.getMessage());
+        } finally {
             pool.shutdownNow();
-            jobRepository.findById(jobId).ifPresent(j -> {
-                j.setStatus(BulkImportStatus.FAILED);
-                j.setErrorMessage(truncate(e.getMessage(), 2000));
-                j.setCompletedAt(Instant.now());
-                j.setResultPath(Files.exists(result) ? result.toAbsolutePath().toString() : null);
-                jobRepository.save(j);
-            });
         }
+
+        finish(jobId, result, counts, error);
     }
 
-    private void flushBatch(
-            List<ImportRow> batch,
-            ExecutorService pool,
-            CSVPrinter printer,
-            Object writeLock,
-            AtomicLong success,
-            AtomicLong failed,
-            AtomicLong total,
-            UUID jobId
-    ) {
-        // Process batch in parallel chunks of ~worker size
-        int chunk = Math.max(50, batch.size() / Math.max(1, workerThreads));
-        List<Future<List<RowResult>>> futures = new ArrayList<>();
-
-        for (int i = 0; i < batch.size(); i += chunk) {
-            List<ImportRow> slice = batch.subList(i, Math.min(i + chunk, batch.size()));
-            futures.add(pool.submit(() -> processSlice(slice)));
-        }
-
+    private void processBatch(List<ImportRow> batch, Map<String, Role> roles,
+                              Set<String> seenEmails, ExecutorService pool,
+                              CSVPrinter printer, Counts counts, UUID jobId) {
         List<RowResult> results = new ArrayList<>(batch.size());
-        for (Future<List<RowResult>> f : futures) {
-            try {
-                results.addAll(f.get());
-            } catch (Exception e) {
-                log.warn("Batch slice failed: {}", e.getMessage());
+        List<Pending> candidates = new ArrayList<>(batch.size());
+
+        // 1. Cheap checks first
+        for (ImportRow row : batch) {
+            String email = row.getEmail() == null ? null
+                    : row.getEmail().trim().toLowerCase(Locale.ROOT);
+            Set<Role> userRoles = resolveRoles(row.getRoles(), roles);
+
+            if (row.getName() == null || row.getName().isBlank()) {
+                results.add(result(row, email, "FAIL", "Name is required"));
+            } else if (email == null || !email.contains("@")) {
+                results.add(result(row, email, "FAIL", "Valid email is required"));
+            } else if (row.getPassword() == null || row.getPassword().length() < 6) {
+                results.add(result(row, email, "FAIL", "Password must be at least 6 characters"));
+            } else if (userRoles == null) {
+                results.add(result(row, email, "FAIL", "Role not allowed"));
+            } else if (!seenEmails.add(email)) {
+                results.add(result(row, email, "FAIL", "Duplicate email in file"));
+            } else {
+                candidates.add(new Pending(row, email, userRoles));
             }
         }
 
-        long s = results.stream().filter(r -> "PASS".equals(r.getStatus())).count();
-        long f = results.size() - s;
-        success.addAndGet(s);
-        failed.addAndGet(f);
-        total.addAndGet(results.size());
+        // 2. One query per batch instead of one per row
+        Set<String> existing = candidates.isEmpty() ? Set.of()
+                : userRepository.findExistingEmails(
+                candidates.stream().map(Pending::email).toList());
 
-        synchronized (writeLock) {
-            try {
-                for (RowResult r : results) {
-                    printer.printRecord(r.getRowNumber(), r.getName(), r.getEmail(), r.getStatus(), r.getMessage());
-                }
-                printer.flush();
-            } catch (Exception e) {
-                log.warn("Failed writing result rows: {}", e.getMessage());
+        // 3. Hash in parallel, with no transaction or DB connection held
+        List<Callable<Hashed>> tasks = new ArrayList<>();
+        for (Pending p : candidates) {
+            if (existing.contains(p.email())) {
+                results.add(result(p.row(), p.email(), "FAIL", "Email already registered"));
+            } else {
+                tasks.add(() -> new Hashed(p, passwordEncoder.encode(p.row().getPassword())));
             }
         }
-
-        // Periodic progress update
-        transactionTemplate.executeWithoutResult(status ->
-                jobRepository.incrementCounts(jobId, results.size(), s, f));
-    }
-
-    private List<RowResult> processSlice(List<ImportRow> rows) {
-        return transactionTemplate.execute(status -> {
-            List<RowResult> out = new ArrayList<>(rows.size());
-            Role defaultRole = roleRepository.findByName("USER")
-                    .orElseGet(() -> roleRepository.save(Role.builder().name("USER").description("Default").build()));
-
-            for (ImportRow row : rows) {
-                out.add(processOne(row, defaultRole));
-            }
-            return out;
-        });
-    }
-
-    private RowResult processOne(ImportRow row, Role defaultRole) {
-        String name = row.getName();
-        String email = row.getEmail() == null ? null : row.getEmail().trim().toLowerCase(Locale.ROOT);
-        String password = row.getPassword();
-
-        if (name == null || name.isBlank()) {
-            return fail(row, "Name is required");
-        }
-        if (email == null || email.isBlank() || !email.contains("@")) {
-            return fail(row, "Valid email is required");
-        }
-        if (password == null || password.length() < 6) {
-            return fail(row, "Password must be at least 6 characters");
-        }
-        if (userRepository.existsByEmail(email)) {
-            return fail(row, "Email already registered");
-        }
-
+        List<Hashed> hashed = new ArrayList<>(tasks.size());
         try {
-            Set<Role> roles = resolveRoles(row.getRoles(), defaultRole);
-            User user = User.builder()
-                    .name(name.trim())
-                    .email(email)
-                    .passwordHash(passwordEncoder.encode(password))
-                    .roles(roles)
-                    .build();
-            userRepository.save(user);
-            return RowResult.builder()
-                    .rowNumber(row.getRowNumber())
-                    .name(name)
-                    .email(email)
-                    .status("PASS")
-                    .message("Created")
-                    .build();
-        } catch (Exception e) {
-            return fail(row, "Save failed: " + e.getMessage());
+            for (Future<Hashed> f : pool.invokeAll(tasks)) {
+                hashed.add(f.get());
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Import interrupted", e);
+        } catch (ExecutionException e) {
+            throw new IllegalStateException("Password hashing failed", e);
+        }
+
+        // 4. Save the batch; only report PASS after the commit
+        save(hashed, results);
+
+        results.sort(Comparator.comparingLong(RowResult::getRowNumber));
+        long passed = results.stream().filter(r -> "PASS".equals(r.getStatus())).count();
+        long failed = results.size() - passed;
+        try {
+            for (RowResult r : results) {
+                printer.printRecord(r.getRowNumber(), r.getName(), r.getEmail(),
+                        r.getStatus(), r.getMessage());
+            }
+            printer.flush();
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+
+        counts.total += results.size();
+        counts.success += passed;
+        counts.failed += failed;
+        transactionTemplate.executeWithoutResult(s ->
+                jobRepository.incrementCounts(jobId, results.size(), passed, failed));
+    }
+
+    private void save(List<Hashed> hashed, List<RowResult> results) {
+        try {
+            transactionTemplate.executeWithoutResult(s ->
+                    userRepository.saveAll(hashed.stream().map(this::toUser).toList()));
+            hashed.forEach(h -> results.add(
+                    result(h.pending().row(), h.pending().email(), "PASS", "Created")));
+        } catch (DataIntegrityViolationException batchFailure) {
+            // One bad row rolled back the batch: retry one by one with fresh objects
+            for (Hashed h : hashed) {
+                Pending p = h.pending();
+                try {
+                    userRepository.save(toUser(h));
+                    results.add(result(p.row(), p.email(), "PASS", "Created"));
+                } catch (DataIntegrityViolationException e) {
+                    results.add(result(p.row(), p.email(), "FAIL",
+                            "Rejected by database (duplicate or invalid value)"));
+                }
+            }
         }
     }
 
-    private Set<Role> resolveRoles(String rolesCsv, Role defaultRole) {
-        if (rolesCsv == null || rolesCsv.isBlank()) {
-            return new HashSet<>(Set.of(defaultRole));
-        }
-        Set<String> names = Arrays.stream(rolesCsv.split("[,;|]"))
-                .map(String::trim)
-                .filter(s -> !s.isEmpty())
-                .map(String::toUpperCase)
-                .collect(Collectors.toSet());
-        if (names.isEmpty()) {
-            return new HashSet<>(Set.of(defaultRole));
-        }
-        Set<Role> roles = new HashSet<>();
-        for (String n : names) {
-            Role r = roleRepository.findByName(n)
-                    .orElseGet(() -> roleRepository.save(Role.builder().name(n).description("Auto-created").build()));
-            roles.add(r);
-        }
-        return roles;
+    private User toUser(Hashed h) {
+        return User.builder()
+                .name(h.pending().row().getName().trim())
+                .email(h.pending().email())
+                .passwordHash(h.hash())
+                .roles(new HashSet<>(h.pending().roles()))
+                .build();
     }
 
-    private RowResult fail(ImportRow row, String message) {
+    private Map<String, Role> loadRoles() {
+        roleRepository.findByName("USER").orElseGet(() -> roleRepository.save(
+                Role.builder().name("USER").description("Default").build()));
+        return roleRepository.findAll().stream()
+                .filter(r -> IMPORTABLE_ROLES.contains(r.getName()))
+                .collect(Collectors.toMap(Role::getName, r -> r));
+    }
+
+    /** Returns null if any requested role is not allowed. */
+    private Set<Role> resolveRoles(String csv, Map<String, Role> roles) {
+        Set<Role> out = new HashSet<>();
+        if (csv != null) {
+            for (String part : csv.split("[,;|]")) {
+                String name = part.trim().toUpperCase(Locale.ROOT);
+                if (name.isEmpty()) continue;
+                Role role = roles.get(name);
+                if (role == null) return null;
+                out.add(role);
+            }
+        }
+        if (out.isEmpty()) out.add(roles.get("USER"));
+        return out;
+    }
+
+    private RowResult result(ImportRow row, String email, String status, String message) {
         return RowResult.builder()
                 .rowNumber(row.getRowNumber())
                 .name(row.getName())
-                .email(row.getEmail())
-                .status("FAIL")
+                .email(email)
+                .status(status)
                 .message(message)
                 .build();
     }
 
-    private String truncate(String s, int max) {
-        if (s == null) return null;
-        return s.length() <= max ? s : s.substring(0, max);
+    private void finish(UUID jobId, Path result, Counts c, String error) {
+        jobRepository.findById(jobId).ifPresent(j -> {
+            j.setTotalRows(c.total);
+            j.setProcessedRows(c.total);
+            j.setSuccessRows(c.success);
+            j.setFailedRows(c.failed);
+            j.setStatus(error == null ? BulkImportStatus.COMPLETED : BulkImportStatus.FAILED);
+            j.setErrorMessage(error == null ? null
+                    : error.substring(0, Math.min(error.length(), 2000)));
+            j.setResultPath(Files.exists(result) ? result.toAbsolutePath().toString() : null);
+            j.setCompletedAt(Instant.now());
+            jobRepository.save(j);
+        });
     }
 }

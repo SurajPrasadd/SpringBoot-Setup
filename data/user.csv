@@ -1,0 +1,3 @@
+name,email,password,roles
+Bob,bob@example.com,secret123,USER
+Carol,carol@example.com,secret456,USER,SELLER
