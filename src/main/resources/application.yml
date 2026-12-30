@@ -11,6 +11,16 @@ spring:
     properties:
       hibernate.jdbc.batch_size: ${HIBERNATE_BATCH_SIZE:500}
       hibernate.order_inserts: true
+  security:
+    oauth2:
+      client:
+        registration:
+          google:
+            client-id: ${GOOGLE_CLIENT_ID}
+            client-secret: ${GOOGLE_CLIENT_SECRET}
+            scope:
+              - email
+              - profile
   servlet:
     multipart:
       max-file-size: ${UPLOAD_MAX_SIZE:500MB}
@@ -37,10 +47,12 @@ app:
     batch-size: ${BULK_IMPORT_BATCH_SIZE:1000}
     worker-threads: ${BULK_IMPORT_THREADS:0}
     public-dir: ${BULK_IMPORT_PUBLIC_DIR:./data/public-results}
+  oauth2:
+    success-redirect-url: http://localhost:3000/oauth2/success
   admin:
     email: ${ADMIN_EMAIL:}
     password: ${ADMIN_PASSWORD:}
-  public-api-url: ${PUBLIC_API_URL:https://api.github.com/zen}
+
 management:
   endpoints.web.exposure.include: health,info,metrics
   otlp.metrics.export.enabled: false

@@ -265,3 +265,5 @@ curl -s -X GET "$BASE/api/v1/users?page=0&size=10" -H "Authorization: Bearer $AC
 # JOB_ID=$(echo "$JOB" | sed -n 's/.*"jobId":"\([^"]*\)".*/\1/p')
 # curl -s -X GET "$BASE/api/v1/bulk-import/users/$JOB_ID/status" -H "Authorization: Bearer $ACCESS"
 ```
+
+http://localhost:8080/api/v1/auth/google

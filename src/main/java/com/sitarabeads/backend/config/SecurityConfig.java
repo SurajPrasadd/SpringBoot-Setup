@@ -1,5 +1,7 @@
 package com.sitarabeads.backend.config;
 
+import com.sitarabeads.backend.config.handler.OAuth2AuthenticationFailureHandler;
+import com.sitarabeads.backend.config.handler.OAuth2AuthenticationSuccessHandler;
 import com.sitarabeads.backend.security.BasicAuthClientFilter;
 import com.sitarabeads.backend.security.CustomUserDetailsService;
 import com.sitarabeads.backend.security.JwtAuthenticationFilter;
@@ -36,24 +38,26 @@ public class SecurityConfig {
 
     private final CustomUserDetailsService userDetailsService;
     private final PasswordEncoder passwordEncoder;
+    private final OAuth2AuthenticationSuccessHandler oAuth2AuthenticationSuccessHandler;
+    private final OAuth2AuthenticationFailureHandler oAuth2AuthenticationFailureHandler;
 
     /** Fully public — no auth required. */
     private static final String[] PUBLIC_URLS = {
             "/api/v1/auth/register",
             "/api/v1/auth/login",
-            "/public/results/**",          // bulk import result files
+            "/public/results/**",
             "/actuator/health",
             "/actuator/info",
             "/v3/api-docs/**",
             "/swagger-ui/**",
             "/swagger-ui.html",
-            "/error"
+            "/error",
+            "/api/v1/auth/google",
+            // Google OAuth2 endpoints
+            "/oauth2/**",
+            "/login/oauth2/**"
     };
 
-    /**
-     * Filters are method parameters (not constructor deps) so they do not
-     * participate in a cycle with this config class.
-     */
     @Bean
     public SecurityFilterChain securityFilterChain(
             HttpSecurity http,
@@ -68,7 +72,6 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(PUBLIC_URLS).permitAll()
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
-                        // Refresh requires Basic Auth client (ROLE_BASIC_CLIENT)
                         .requestMatchers("/api/v1/auth/refresh").hasRole("BASIC_CLIENT")
                         .requestMatchers("/api/v1/users/**").hasAnyRole("ADMIN", "USER")
                         .requestMatchers("/api/v1/bulk-import/**").hasAnyRole("ADMIN", "USER")
@@ -77,6 +80,16 @@ public class SecurityConfig {
                 )
                 .httpBasic(AbstractHttpConfigurer::disable)
                 .formLogin(AbstractHttpConfigurer::disable)
+                .oauth2Login(oauth2 -> oauth2
+                        .authorizationEndpoint(auth -> auth
+                                .baseUri("/oauth2/authorization")
+                        )
+                        .redirectionEndpoint(redir -> redir
+                                .baseUri("/login/oauth2/code/*")
+                        )
+                        .successHandler(oAuth2AuthenticationSuccessHandler)
+                        .failureHandler(oAuth2AuthenticationFailureHandler)
+                )
                 .exceptionHandling(e -> e
                         .authenticationEntryPoint(new HttpStatusEntryPoint(HttpStatus.UNAUTHORIZED)))
                 .authenticationProvider(authenticationProvider())
