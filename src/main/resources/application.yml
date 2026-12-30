@@ -33,6 +33,9 @@ spring:
     type: redis
     redis.time-to-live: 60s
   docker.compose.enabled: ${DOCKER_COMPOSE_ENABLED:false}
+  threads:
+    virtual:
+      enabled: true
 app:
   upload-dir: ${UPLOAD_DIR:uploads}
   import:
@@ -45,7 +48,7 @@ app:
   bulk-import:
     storage-dir: ${BULK_IMPORT_DIR:./data/bulk-import}
     batch-size: ${BULK_IMPORT_BATCH_SIZE:1000}
-    worker-threads: ${BULK_IMPORT_THREADS:0}
+#    worker-threads: ${BULK_IMPORT_THREADS:0}
     public-dir: ${BULK_IMPORT_PUBLIC_DIR:./data/public-results}
   oauth2:
     success-redirect-url: http://localhost:3000/oauth2/success

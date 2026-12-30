@@ -26,7 +26,8 @@ import java.util.concurrent.*;
 import java.util.stream.Collectors;
 
 /**
- * One thread reads the file and writes to the DB. The pool only hashes passwords.
+ * One virtual thread reads the file and writes to the DB.
+ * Password hashing also runs on virtual threads (unbounded, cheap).
  */
 @Service
 @RequiredArgsConstructor
@@ -45,10 +46,6 @@ public class BulkImportProcessor {
 
     @Value("${app.bulk-import.batch-size:1000}")
     private int batchSize;
-
-    /** 0 means one hashing thread per CPU core. */
-    @Value("${app.bulk-import.worker-threads:0}")
-    private int workerThreads;
 
     @Value("${app.bulk-import.public-dir:./data/public-results}")
     private String publicDir;
@@ -78,45 +75,45 @@ public class BulkImportProcessor {
         Path result = Path.of(publicDir).toAbsolutePath().normalize()
                 .resolve(UUID.randomUUID() + ".csv");
         Counts counts = new Counts();
-        ExecutorService pool = Executors.newFixedThreadPool(workerThreads > 0
-                ? workerThreads
-                : Runtime.getRuntime().availableProcessors());
-        String error = null;
 
-        try {
-            Files.createDirectories(result.getParent());
-        } catch (IOException e) {
-            log.error("Cannot create result folder", e);
-        }
+        // Virtual-thread-per-task executor – perfect for CPU-light but blocking work
+        // (BCrypt/Argon2 hashing). No fixed size needed.
+        try (ExecutorService pool = Executors.newVirtualThreadPerTaskExecutor()) {
+            String error = null;
 
-        try (CSVPrinter printer = new CSVPrinter(
-                Files.newBufferedWriter(result, StandardCharsets.UTF_8),
-                CSVFormat.DEFAULT.builder()
-                        .setHeader("row", "name", "email", "status", "message")
-                        .build())) {
-
-            Map<String, Role> roles = loadRoles();
-            Set<String> seenEmails = new HashSet<>(); // duplicates inside the file
-            List<ImportRow> batch = new ArrayList<>(batchSize);
-
-            fileParser.parse(source, job.getOriginalFilename(), row -> {
-                batch.add(row);
-                if (batch.size() >= batchSize) {
-                    processBatch(batch, roles, seenEmails, pool, printer, counts, jobId);
-                    batch.clear();
-                }
-            });
-            if (!batch.isEmpty()) {
-                processBatch(batch, roles, seenEmails, pool, printer, counts, jobId);
+            try {
+                Files.createDirectories(result.getParent());
+            } catch (IOException e) {
+                log.error("Cannot create result folder", e);
             }
-        } catch (Exception e) {
-            log.error("Bulk import {} failed", jobId, e);
-            error = String.valueOf(e.getMessage());
-        } finally {
-            pool.shutdownNow();
-        }
 
-        finish(jobId, result, counts, error);
+            try (CSVPrinter printer = new CSVPrinter(
+                    Files.newBufferedWriter(result, StandardCharsets.UTF_8),
+                    CSVFormat.DEFAULT.builder()
+                            .setHeader("row", "name", "email", "status", "message")
+                            .build())) {
+
+                Map<String, Role> roles = loadRoles();
+                Set<String> seenEmails = new HashSet<>(); // duplicates inside the file
+                List<ImportRow> batch = new ArrayList<>(batchSize);
+
+                fileParser.parse(source, job.getOriginalFilename(), row -> {
+                    batch.add(row);
+                    if (batch.size() >= batchSize) {
+                        processBatch(batch, roles, seenEmails, pool, printer, counts, jobId);
+                        batch.clear();
+                    }
+                });
+                if (!batch.isEmpty()) {
+                    processBatch(batch, roles, seenEmails, pool, printer, counts, jobId);
+                }
+            } catch (Exception e) {
+                log.error("Bulk import {} failed", jobId, e);
+                error = String.valueOf(e.getMessage());
+            }
+
+            finish(jobId, result, counts, error);
+        }
     }
 
     private void processBatch(List<ImportRow> batch, Map<String, Role> roles,
@@ -151,7 +148,7 @@ public class BulkImportProcessor {
                 : userRepository.findExistingEmails(
                 candidates.stream().map(Pending::email).toList());
 
-        // 3. Hash in parallel, with no transaction or DB connection held
+        // 3. Hash in parallel on virtual threads (no transaction / DB connection held)
         List<Callable<Hashed>> tasks = new ArrayList<>();
         for (Pending p : candidates) {
             if (existing.contains(p.email())) {
@@ -160,6 +157,7 @@ public class BulkImportProcessor {
                 tasks.add(() -> new Hashed(p, passwordEncoder.encode(p.row().getPassword())));
             }
         }
+
         List<Hashed> hashed = new ArrayList<>(tasks.size());
         try {
             for (Future<Hashed> f : pool.invokeAll(tasks)) {
