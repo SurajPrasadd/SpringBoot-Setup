@@ -33,12 +33,12 @@ public class UserController {
         page = Math.max(page, 0);
 
         PageResponse<UserResponse> result = userService.listUsers(page, size, sortBy, sortDir, search);
-        return ResponseEntity.ok(ApiResponse.ok(result));
+        return ResponseEntity.ok(ApiResponse.success(result));
     }
 
     @GetMapping("/{id}")
     @PreAuthorize("hasAnyRole('USER', 'ADMIN')")
     public ResponseEntity<ApiResponse<UserResponse>> getUser(@PathVariable Integer id) {
-        return ResponseEntity.ok(ApiResponse.ok(userService.getById(id)));
+        return ResponseEntity.ok(ApiResponse.success(userService.getById(id)));
     }
 }

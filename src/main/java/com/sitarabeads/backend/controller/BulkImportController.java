@@ -33,7 +33,7 @@ public class BulkImportController {
             @RequestPart("file") MultipartFile file
     ) {
         BulkImportJobResponse job = bulkImportService.startImport(file);
-        return ResponseEntity.accepted().body(ApiResponse.ok("Import queued", job));
+        return ResponseEntity.accepted().body(ApiResponse.success("Import queued", job));
     }
 
     /**
@@ -42,7 +42,7 @@ public class BulkImportController {
     @GetMapping("/users/{jobId}/status")
     @PreAuthorize("hasAnyRole('ADMIN', 'USER')")
     public ResponseEntity<ApiResponse<BulkImportJobResponse>> status(@PathVariable UUID jobId) {
-        return ResponseEntity.ok(ApiResponse.ok(bulkImportService.getStatus(jobId)));
+        return ResponseEntity.ok(ApiResponse.success(bulkImportService.getStatus(jobId)));
     }
 
     /**

@@ -72,6 +72,7 @@ public class SecurityConfig {
                         .requestMatchers("/api/v1/auth/refresh").hasRole("BASIC_CLIENT")
                         .requestMatchers("/api/v1/users/**").hasAnyRole("ADMIN", "USER")
                         .requestMatchers("/api/v1/bulk-import/**").hasAnyRole("ADMIN", "USER")
+                        .requestMatchers("/api/client/**").hasAnyRole("ADMIN", "USER")
                         .anyRequest().authenticated()
                 )
                 .httpBasic(AbstractHttpConfigurer::disable)

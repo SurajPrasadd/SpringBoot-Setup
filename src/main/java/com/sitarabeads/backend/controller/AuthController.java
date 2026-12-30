@@ -22,7 +22,7 @@ public class AuthController {
     public ResponseEntity<ApiResponse<AuthResponse>> register(@Valid @RequestBody RegisterRequest request) {
         AuthResponse response = authService.register(request);
         return ResponseEntity.status(HttpStatus.CREATED)
-                .body(ApiResponse.ok("Registered successfully", response));
+                .body(ApiResponse.success("Registered successfully", response));
     }
 
     @PostMapping("/login")
@@ -31,13 +31,13 @@ public class AuthController {
             HttpServletRequest httpRequest
     ) {
         AuthResponse response = authService.login(request, httpRequest);
-        return ResponseEntity.ok(ApiResponse.ok("Login successful", response));
+        return ResponseEntity.ok(ApiResponse.success("Login successful", response));
     }
 
     @PostMapping("/refresh")
     public ResponseEntity<ApiResponse<AuthResponse>> refresh(@Valid @RequestBody RefreshTokenRequest request) {
         AuthResponse response = authService.refresh(request);
-        return ResponseEntity.ok(ApiResponse.ok("Token refreshed", response));
+        return ResponseEntity.ok(ApiResponse.success("Token refreshed", response));
     }
 
     @PostMapping("/logout")
@@ -46,17 +46,17 @@ public class AuthController {
         if (authHeader != null && authHeader.startsWith("Bearer ")) {
             authService.logout(authHeader.substring(7));
         }
-        return ResponseEntity.ok(ApiResponse.ok("Logged out successfully", null));
+        return ResponseEntity.ok(ApiResponse.success("Logged out successfully", null));
     }
 
     @PostMapping("/logout-all")
     public ResponseEntity<ApiResponse<Void>> logoutAll(@AuthenticationPrincipal CustomUserDetails principal) {
         authService.logoutAll(principal.getId());
-        return ResponseEntity.ok(ApiResponse.ok("Logged out from all devices", null));
+        return ResponseEntity.ok(ApiResponse.success("Logged out from all devices", null));
     }
 
     @GetMapping("/me")
     public ResponseEntity<ApiResponse<UserResponse>> me(@AuthenticationPrincipal CustomUserDetails principal) {
-        return ResponseEntity.ok(ApiResponse.ok(UserResponse.from(principal.getUser())));
+        return ResponseEntity.ok(ApiResponse.success(UserResponse.from(principal.getUser())));
     }
 }
